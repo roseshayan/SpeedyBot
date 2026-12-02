@@ -18,7 +18,7 @@ except ImportError:  # pragma: no cover
         pass
 
 from . import context as C
-from . import ui
+from . import admin_festivals, ui
 
 
 LEGACY_WIZARDS = {
@@ -558,6 +558,8 @@ def _fix_spec(call):
 
 def _wizard_spec(call):
     data = call.data or ""
+    if data == "fest:create":
+        return "ساخت جشنواره", admin_festivals.CREATE_GUIDE, admin_festivals.create, ()
     if data.startswith("admin:"):
         return _legacy_spec(call)
     if data.startswith("plus:"):
@@ -571,6 +573,8 @@ def _is_wizard(call):
     if not C.is_admin(call.from_user.id):
         return False
     data = call.data or ""
+    if data == "fest:create":
+        return True
     parts = data.split(":")
     if len(parts) < 2:
         return data == "ux:cancel"
@@ -605,7 +609,7 @@ def wizard_callback(call):
 def _is_admin_navigation(call):
     if not C.is_admin(call.from_user.id):
         return False
-    return (call.data or "").startswith(("admin:", "plus:", "fix:", "ux:", "custom:"))
+    return (call.data or "").startswith(("admin:", "plus:", "fix:", "ux:", "custom:", "fest:"))
 
 
 def state_guard(call):

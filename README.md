@@ -36,6 +36,7 @@ The installer checks the panel API and starts `xui-bot.service`. Confirm it with
 | Store | Plans, manual receipt approval, wallet checkout, renewals and volume add-ons |
 | Customer account | Live usage, subscription links, direct configs, QR codes, and connection guides |
 | Control Center | Trial and plan inbounds, verification rules, rewards, CRM, notifications, and backups |
+| Sales festivals | Scheduled purchase or renewal discounts with audience targeting and usage limits |
 
 ## Update an existing installation
 

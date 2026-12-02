@@ -1,5 +1,9 @@
 # SpeedyBot migration notes
 
+## v5.0.0 → v5.1.0
+
+Startup adds the festival table and nullable campaign fields to existing transactions. Historical orders retain their recorded amounts. No festival runs until an administrator creates one from the Control Center. [5.1.0 release notes](docs/releases/RELEASE_NOTES_v5.1.0.md)
+
 ## v4.x → v5.0.0
 
 1. Ensure **Python 3.11+** is installed. Current pyTelegramBotAPI and Pillow require it. Ubuntu 24.04's Python 3.12 is supported.

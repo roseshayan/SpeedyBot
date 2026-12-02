@@ -202,15 +202,23 @@ def apply():
             return False
         return C.ORIGINALS["purchase_gate"](uid)
 
-    def checkout(uid, plan, payment_method, kind="NEW", target_service_email=None, extra_volume_gb=0):
-        blocked, reason = C.blocked(uid)
+    def checkout(uid, plan, payment_method, kind="NEW", target_service_email=None, extra_volume_gb=0,
+                 maximum_price=None):
+        try:
+            blocked, reason = C.blocked(uid)
+            mode = C.mode()
+        except Exception as exc:
+            core.report_operation_error("بررسی شرایط سفارش", exc, user_id=uid)
+            return None, core.CHECKOUT_ERROR
         if blocked:
             return None, "دسترسی خرید این حساب محدود شده است." + (f" دلیل: {reason}" if reason else "")
-        if C.mode() == "MAINTENANCE":
+        if mode == "MAINTENANCE":
             return None, C.setting("maintenance_message", "🛠 سرویس موقتاً در حال نگهداری است.")
-        if C.mode() == "SALES_PAUSED":
+        if mode == "SALES_PAUSED":
             return None, C.setting("sales_paused_message", "🛒 فروش و تمدید موقتاً متوقف شده است.")
-        return C.ORIGINALS["checkout"](uid, plan, payment_method, kind, target_service_email, extra_volume_gb)
+        return C.ORIGINALS["checkout"](
+            uid, plan, payment_method, kind, target_service_email, extra_volume_gb, maximum_price
+        )
 
     def trial_enabled():
         return False if C.mode() == "MAINTENANCE" else bool(C.ORIGINALS["trial_enabled"]())
@@ -284,7 +292,7 @@ def apply():
             f"expected={sorted(expected)} actual={sorted(actual)}"
         )
 
-    def delivery_links(user_email, sub_id, headers, request_proxies):
+    def delivery_links(user_email, sub_id, headers, request_proxies, *, strict=False):
         if sub_id:
             try:
                 response = core.requests.get(
@@ -300,7 +308,7 @@ def apply():
                         return links
             except Exception:
                 pass
-        return C.ORIGINALS["delivery_links"](user_email, sub_id, headers, request_proxies)
+        return C.ORIGINALS["delivery_links"](user_email, sub_id, headers, request_proxies, strict=strict)
 
     core.purchase_gate = purchase_gate
     core._create_checkout_transaction = checkout

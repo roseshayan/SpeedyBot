@@ -32,7 +32,15 @@ def _shop(message):
     if C.setting('plan_categories_enabled','1')!='1': return C.CORE.show_plans(message)
     m,rows=ui.categories_markup()
     if not rows: return C.CORE.show_plans(message)
-    C.BOT.send_message(message.chat.id,f'🛍 <b>{escape(C.brand_name())}</b>\n━━━━━━━━━━━━━━━━\nدسته موردنظر را انتخاب کنید:',parse_mode='HTML',reply_markup=m)
+    plans = C.CORE.get_active_plans()
+    offer_text = ""
+    if C.CORE.festival_prices(message.from_user.id, plans):
+        offer_text = "\n🎉 قیمت جشنواره را کنار پلان‌های مشمول می‌بینید."
+    C.BOT.send_message(
+        message.chat.id,
+        f"🛍 <b>{escape(C.brand_name())}</b>\n━━━━━━━━━━━━━━━━\nدسته موردنظر را انتخاب کنید.{offer_text}",
+        parse_mode="HTML", reply_markup=m,
+    )
 
 
 def _account(message):
