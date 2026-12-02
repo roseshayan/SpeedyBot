@@ -1,6 +1,7 @@
 from html import escape
 
 from . import context as C
+from . import festivals
 
 
 def _owned_linked_service(user_id, linked_id):
@@ -28,13 +29,16 @@ def _renew_menu(user_id, linked_id):
 
     balance = int(C.CORE.get_user_balance(user_id) or 0)
     markup = C.CORE.types.InlineKeyboardMarkup(row_width=1)
+    prices = C.CORE.festival_prices(user_id, plans, "RENEWAL")
     for plan in plans:
         pid = int(plan["id"])
-        price = int(plan["price"] or 0)
+        offer = prices.get(pid)
+        price = offer[0] if offer else int(plan["price"] or 0)
+        badge = "🎉 " if offer else ""
         name = str(plan["name"] or f"پلن #{pid}")
         markup.add(
             C.inline(
-                f"💳 تمدید با {name[:35]} — {price:,} تومان",
+                f"{badge}💳 تمدید با {name[:35]} — {price:,} تومان",
                 callback_data=f"linked:renewcard:{int(linked_id)}:{pid}",
                 style_name="primary",
             )
@@ -43,7 +47,7 @@ def _renew_menu(user_id, linked_id):
             markup.add(
                 C.inline(
                     f"👛 کیف پول | {name[:35]}",
-                    callback_data=f"linked:renewwallet:{int(linked_id)}:{pid}",
+                    callback_data=festivals.wallet_callback(f"linked:renewwallet:{int(linked_id)}:{pid}", offer),
                     style_name="success",
                 )
             )
@@ -123,7 +127,8 @@ def callback(call):
             C.BOT.answer_callback_query(call.id)
             C.CORE._start_card_checkout(uid, uid, plan, "RENEWAL", service["email"])
         else:
-            C.CORE._start_wallet_checkout(call, plan, "RENEWAL", service["email"])
+            kwargs = {"maximum_price": int(parts[4])} if len(parts) == 5 else {}
+            C.CORE._start_wallet_checkout(call, plan, "RENEWAL", service["email"], **kwargs)
         return
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.1.0 — 2026-12-02
+
+- Add scheduled sales festivals with percentage or fixed discounts, audience targeting, usage limits, and sales statistics.
+- Show festival prices in the storefront and renewal menus. Recheck eligibility at payment and prevent stale wallet buttons from authorizing a higher charge.
+- Give customers operation-specific messages when panel lookups or ordering fail. Send administrators the timestamp, context, and technical details with credentials redacted from the report.
+- See the [5.1.0 release notes](docs/releases/RELEASE_NOTES_v5.1.0.md) for setup and upgrade details.
+
 ## 5.0.0 — 2026-11-11
 
 - Require Python 3.11+ and pin current pyTelegramBotAPI 4.37.1, requests 2.34.2, qrcode 8.2 and Pillow 13.0.0.

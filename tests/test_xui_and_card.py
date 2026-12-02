@@ -3,8 +3,10 @@ import re
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from html import unescape
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from speedybot import env_manager
@@ -210,6 +212,55 @@ class XuiAndCardTests(unittest.TestCase):
         with patch.object(core.requests, "get", return_value=response):
             with self.assertRaises(RuntimeError):
                 core._get_client_data("alice", {}, None)
+
+    def test_application_lookup_error_and_missing_record_are_distinct(self):
+        response = Mock(status_code=200, text="panel failure", url="https://panel.example.com")
+        with patch.object(core, "_xui_url", return_value=response.url):
+            with patch.object(core.requests, "get", return_value=response):
+                response.json.return_value = {"success": False, "msg": "failed: record not found"}
+                self.assertEqual(core._get_client_data("alice", {}, None), {})
+                self.assertFalse(core._user_owns_subscription(123, "missing"))
+                response.json.return_value = {"success": False, "msg": "database is locked"}
+                with self.assertRaises(RuntimeError):
+                    core._get_client_data("alice", {}, None)
+                with self.assertRaises(RuntimeError):
+                    core._user_owns_subscription(123, "unavailable")
+
+    def test_panel_error_reports_context_to_admins_and_generic_text_to_customer(self):
+        core.update_db_setting("xui_bearer_token", "private-panel-token")
+        failure = Mock(status_code=503, text="upstream down private-panel-token", url="https://panel.example.com")
+        failure.json.return_value = {"success": False}
+        with patch.object(core, "_get_client_data", return_value={"email": "alice", "subId": "id"}):
+            with patch.object(core, "_xui_url", return_value=failure.url):
+                with patch.object(core.requests, "get", return_value=failure):
+                    with patch.object(core, "get_admin_ids", return_value=[9, 10]):
+                        with patch.object(core.bot, "send_message", side_effect=[RuntimeError("blocked"), None, None]) as send:
+                            with self.assertLogs("speedybot.core", level="WARNING") as logs:
+                                core.send_xui_status(123, "alice", 42)
+        first, admin, customer = [call.args for call in send.call_args_list]
+        self.assertEqual(first[0], 9)
+        self.assertEqual(admin[0], 10)
+        self.assertIn("HTTP 503", admin[1])
+        self.assertIn("upstream down", admin[1])
+        self.assertIn("استعلام وضعیت زنده سرویس", admin[1])
+        self.assertIn("کاربر: 123", admin[1])
+        self.assertIn("تراکنش: 42", admin[1])
+        self.assertRegex(admin[1], r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \+0330")
+        self.assertEqual(customer, (123, f"❌ {core.STATUS_ERROR}"))
+        self.assertNotIn("private-panel-token", "\n".join(logs.output) + admin[1])
+
+    def test_checkout_operational_failure_keeps_sqlite_details_out_of_customer_message(self):
+        plan = core.get_plan(1)
+        with (
+            patch.object(core, "_db_connect", side_effect=sqlite3.OperationalError("disk I/O error")),
+            patch.object(core.bot, "send_message") as send,
+            self.assertLogs("speedybot.core"),
+        ):
+            core._start_card_checkout(222, 222, plan)
+        admin, customer = [call.args for call in send.call_args_list]
+        self.assertEqual(admin[0], core.ADMIN_ID)
+        self.assertIn("disk I/O error", admin[1])
+        self.assertEqual(customer, (222, f"❌ {core.CHECKOUT_ERROR}"))
 
     def test_new_protocol_share_links_survive_filtering(self):
         from speedybot import corepatch
@@ -484,7 +535,90 @@ class XuiAndCardTests(unittest.TestCase):
             content = config.read()
         self.assertIn("keep.speed-ping.com.secret", content)
 
+    def test_festival_targets_trial_and_first_purchase_and_chooses_higher_discount(self):
+        core.init_db()
+        buyer = core.ADMIN_ID
+        plan = core.get_plan(1)
+        now = int(core.time.time())
+        with closing(core._db_connect()) as conn, conn:
+            conn.executemany(
+                """INSERT INTO festivals
+                   (title,discount_type,value,audience,scope,starts_at,ends_at,max_uses,per_user_limit)
+                   VALUES (?,?,?,?,?,?,?,0,1)""",
+                [
+                    ("First", "PERCENT", 20, "FIRST", "NEW", now - 60, now + 60),
+                    ("Trial", "FIXED", 45_000, "TRIAL", "NEW", now - 60, now + 60),
+                    ("Renewal", "PERCENT", 10, "ALL", "RENEWAL", now - 60, now + 60),
+                    ("Future", "PERCENT", 80, "ALL", "NEW", now + 60, now + 120),
+                ],
+            )
+            conn.execute("INSERT INTO trial_services(user_id,email,status,created_at) VALUES (?,?,'EXPIRED',?)",
+                         (buyer, "trial", now))
+            conn.execute("INSERT INTO users(id) VALUES (456)")
+            conn.execute("INSERT INTO discount_codes(code,discount_type,value,created_at) VALUES ('LESS','FIXED',?,?)",
+                         (20000, now))
+        self.assertEqual(core.festival_prices(buyer, [plan]), {1: (105000, "Trial")})
+        self.assertEqual(core.festival_prices(456, [plan]), {1: (120000, "First")})
+        self.assertEqual(core.festival_prices(buyer, [plan], "RENEWAL"), {1: (135000, "Renewal")})
+        self.assertEqual(core.festival_prices(buyer, [plan], "VOLUME"), {})
+        self.assertTrue(core.set_pending_discount(buyer, "LESS")[0])
+        result, error = core._create_checkout_transaction(buyer, plan, "CARD")
+        self.assertIsNone(error)
+        self.assertEqual((result["price"], result["festival_title"], result["discount_code"]), (105000, "Trial", None))
+        with closing(core._db_connect()) as conn, conn:
+            stored = conn.execute("SELECT cash_amount,festival_title FROM transactions WHERE id=?", (result["tx_id"],)).fetchone()
+            self.assertEqual(tuple(stored), (105000, "Trial"))
+            self.assertEqual(conn.execute("SELECT pending_discount_code FROM users WHERE id=?", (buyer,)).fetchone()[0], "LESS")
+            conn.execute("UPDATE transactions SET status='APPROVED' WHERE id=?", (result["tx_id"],))
+            conn.execute("UPDATE discount_codes SET value=50000 WHERE code='LESS'")
+        self.assertEqual(core.festival_prices(buyer, [plan]), {})
+        renewal, error = core._create_checkout_transaction(buyer, plan, "CARD", "RENEWAL", "existing")
+        self.assertIsNone(error)
+        self.assertEqual((renewal["price"], renewal["festival_title"], renewal["discount_code"]), (100000, None, "LESS"))
+
+    def test_festival_last_slot_is_atomic_and_expired_receipt_does_not_take_it(self):
+        core.init_db()
+        buyer = core.ADMIN_ID
+        plan = core.get_plan(1)
+        now = int(core.time.time())
+        with closing(core._db_connect()) as conn, conn:
+            conn.execute("INSERT INTO users(id,balance) VALUES (456, 150000)")
+            conn.execute("UPDATE users SET balance=150000 WHERE id=?", (buyer,))
+            conn.execute(
+                """INSERT INTO festivals
+                   (title,discount_type,value,audience,scope,starts_at,ends_at,max_uses,per_user_limit)
+                   VALUES ('Last','FIXED',50000,'ALL','NEW',?,?,1,0)""",
+                (now - 60, now + 120),
+            )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            orders = list(pool.map(lambda uid: core._create_checkout_transaction(uid, plan, "CARD"), [buyer, 456]))
+        self.assertTrue(all(error is None for _, error in orders))
+        self.assertEqual(sorted(order["price"] for order, _ in orders), [100000, 150000])
+        winner = next(uid for uid, (order, _) in zip([buyer, 456], orders) if order["festival_title"])
+        winner_tx = next(order["tx_id"] for order, _ in orders if order["festival_title"])
+        with closing(core._db_connect()) as conn, conn:
+            conn.execute("UPDATE transactions SET created_at=? WHERE id=?", (now - 3601, winner_tx))
+        receipt = SimpleNamespace(
+            from_user=SimpleNamespace(id=winner), chat=SimpleNamespace(id=winner),
+            text=None, photo=[FakePhotoSize("offline-test-receipt")],
+        )
+        with patch.object(core.bot, "send_message"), patch.object(core, "_send_receipt_to_admins") as send_receipt:
+            core.process_receipt(receipt, winner_tx)
+        send_receipt.assert_not_called()
+        wallet, error = core._create_checkout_transaction(winner, plan, "WALLET", maximum_price=100000)
+        self.assertIsNone(error)
+        self.assertEqual(wallet["price"], 100000)
+        self.assertEqual(core.get_user_balance(winner), 50000)
+        with closing(core._db_connect()) as conn:
+            self.assertEqual(conn.execute("SELECT status FROM transactions WHERE id=?", (winner_tx,)).fetchone()[0], "CANCELLED")
+        other = 456 if winner == buyer else buyer
+        result, error = core._create_checkout_transaction(other, plan, "WALLET", maximum_price=100000)
+        self.assertIsNone(result)
+        self.assertIn("قیمت تغییر کرده", error)
+        self.assertEqual(core.get_user_balance(other), 150000)
+
     def test_card_photo_setting_and_checkout(self):
+        core.init_db()
         # Default card photo is empty
         self.assertEqual(core.get_db_setting("card_photo", ""), "")
 

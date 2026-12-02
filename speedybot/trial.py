@@ -54,10 +54,10 @@ def values(uid):
 
 
 def generate(uid, email):
-    gb, days, ip, is_override = values(uid)
-    headers = C.CORE._xui_headers()
-    proxies = C.CORE._xui_proxies()
     try:
+        gb, days, ip, is_override = values(uid)
+        headers = C.CORE._xui_headers()
+        proxies = C.CORE._xui_proxies()
         desired = C.CORE._selected_inbound_ids_for("trial", None, headers, proxies)
         client = C.CORE._get_client_data(email, headers, proxies)
         if not client:
@@ -100,21 +100,19 @@ def generate(uid, email):
         try:
             C.CORE._xui_assign_group(email, C.setting("xui_trial_group", "Trial") or "Trial")
         except Exception as group_error:
-            C.CORE.notify_admins(
-                f"⚠️ تست {email} ساخته شد اما عضویت Group Trial خطا داد: {str(group_error)[:350]}"
-            )
+            C.CORE.report_operation_error("عضویت تست در گروه پنل", group_error, user_id=uid, context=f"سرویس: {email}")
         C.CORE._mark_trial(uid, "ACTIVE")
     except Exception as exc:
-        C.CORE._mark_trial(uid, "FAILED", exc)
+        C.CORE.report_operation_error("صدور تست رایگان", exc, user_id=uid, context=f"سرویس: {email}")
         try:
+            C.CORE._mark_trial(uid, "FAILED", exc)
             C.BOT.send_message(
                 uid,
-                "❌ صدور تست رایگان خطا داد؛ درخواست مصرف‌شده حساب نشد و می‌توانید دوباره تلاش کنید.",
+                "❌ صدور تست رایگان در حال حاضر ممکن نیست. لطفاً کمی بعد دوباره تلاش کنید.",
                 reply_markup=C.CORE.main_menu(),
             )
-        except Exception:
-            pass
-        C.CORE.notify_admins(f"🚨 خطا در صدور تست {uid}: {str(exc)[:700]}")
+        except Exception as delivery_error:
+            C.CORE.report_operation_error("ثبت یا اطلاع‌رسانی خطای تست", delivery_error, user_id=uid)
         return
 
     title = "تست اختصاصی" if is_override else "تست رایگان"
@@ -131,7 +129,7 @@ def generate(uid, email):
         C.BOT.send_message(uid, text, parse_mode="HTML", reply_markup=C.CORE.main_menu())
         C.CORE._send_direct_configs(uid, links)
     except Exception as exc:
-        C.CORE.notify_admins(f"⚠️ تست کاربر {uid} فعال شد اما تحویل کانفیگ خطا داد: {str(exc)[:500]}")
+        C.CORE.report_operation_error("تحویل تست فعال‌شده", exc, user_id=uid, context=f"سرویس: {email}")
     C.CORE._send_guide_cta(uid)
     C.audit(
         "TRIAL_ISSUED",
@@ -184,11 +182,12 @@ def request(message):
                 (uid, email, now),
             )
         c.commit()
-    except Exception:
+    except Exception as exc:
         c.rollback()
+        C.CORE.report_operation_error("ثبت درخواست تست رایگان", exc, user_id=uid)
         C.BOT.send_message(
             message.chat.id,
-            "🎁 تست رایگان برای این حساب قبلاً ثبت شده است.",
+            "❌ در حال حاضر امکان ثبت درخواست تست رایگان نیست. لطفاً کمی بعد دوباره تلاش کنید.",
             reply_markup=C.CORE.main_menu(),
         )
         return
@@ -209,6 +208,7 @@ def request(message):
             reply_markup=C.CORE.main_menu(),
         )
     except Exception as exc:
+        C.CORE.report_operation_error("ارسال وضعیت درخواست تست در تلگرام", exc, user_id=uid)
         C.CORE._mark_trial(uid, "FAILED", exc)
         return
     C.CORE.generate_trial_xui_config(uid, email)

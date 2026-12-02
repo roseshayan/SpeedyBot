@@ -15,7 +15,8 @@ import shutil
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from contextlib import closing
 from html import escape
 
 try:
@@ -25,11 +26,15 @@ except ImportError:
 
 from . import env_manager
 from . import backup_manager
+from . import festivals
 env_manager.load_env_file()
 # --- CONFIGURATIONS (READING FROM SYSTEM ENV) ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 logger = logging.getLogger(__name__)
+CHECKOUT_ERROR = "امکان ثبت سفارش در حال حاضر وجود ندارد. لطفاً کمی بعد دوباره تلاش کنید."
+STATUS_ERROR = "در حال حاضر امکان دریافت وضعیت سرویس نیست. لطفاً کمی بعد دوباره تلاش کنید."
+LINKS_ERROR = "در حال حاضر امکان دریافت لینک اتصال نیست. لطفاً کمی بعد دوباره تلاش کنید."
 
 # تنظیمات اتصال به پنل سنائی
 XUI_API_URL = os.getenv("XUI_API_URL")          # مثلا http://127.0.0.1:2053
@@ -120,6 +125,8 @@ def init_db():
         ('discount_code', 'TEXT'),
         ('discount_amount', 'INTEGER NOT NULL DEFAULT 0'),
         ('extra_volume_gb', 'REAL NOT NULL DEFAULT 0'),
+        ('festival_id', 'INTEGER'),
+        ('festival_title', 'TEXT'),
     ]:
         _ensure_column(cursor, 'transactions', col, definition)
 
@@ -367,6 +374,7 @@ def init_db():
     cursor.execute("UPDATE transactions SET cash_amount = price WHERE payment_method = 'CARD' AND (cash_amount IS NULL OR cash_amount = 0)")
     cursor.execute("UPDATE transactions SET created_at = COALESCE(created_at, ?) WHERE created_at IS NULL", (now_ts,))
 
+    festivals.init_schema(conn)
     conn.commit()
     conn.close()
 
@@ -596,6 +604,52 @@ def notify_admins(text, parse_mode=None, reply_markup=None):
             continue
 
 
+def _safe_error_detail(error):
+    detail = str(error)
+    try:
+        panel_token = get_xui_bearer_token()
+    except Exception:
+        panel_token = XUI_BEARER_TOKEN
+    for token in (BOT_TOKEN, panel_token):
+        if token:
+            detail = detail.replace(token, "[REDACTED]").replace(quote(token, safe=""), "[REDACTED]")
+    detail = re.sub(r"(?i)(bearer\s+)[^\s,;\"']+", r"\1[REDACTED]", detail)
+    detail = re.sub(r"(https?://)[^\s/]+@", r"\1[REDACTED]@", detail)
+    detail = re.sub(r"(?i)(/get/subId/|/subLinks/|/sub/)[^/?\s\"']+", r"\1[REDACTED]", detail)
+    detail = re.sub(r"(?i)\b(?:vless|vmess|trojan|ss|hysteria2|tuic|wg|tg)://[^\s\"']+", "[REDACTED]", detail)
+    detail = re.sub(
+        r'(?i)("(?:password|auth|token|subid|uuid|secret|privatekey|presharedkey)"\s*:\s*")[^"]+',
+        r"\1[REDACTED]",
+        detail,
+    )
+    return detail[:1000]
+
+
+def report_operation_error(operation, error, *, user_id=None, context=None, reply_markup=None):
+    """Deliver diagnostics directly to administrators and retain a server log."""
+    now = datetime.now(timezone(timedelta(hours=3, minutes=30)))
+    lines = [f"🚨 خطای ربات | {operation}", f"🕒 زمان تهران: {now:%Y-%m-%d %H:%M:%S %z}"]
+    if user_id is not None:
+        lines.append(f"👤 کاربر: {user_id}")
+    if context:
+        lines.append(str(context)[:300])
+    lines.append(f"{type(error).__name__}: {_safe_error_detail(error)}")
+    report = "\n".join(lines)
+    logger.error("%s", report)
+    try:
+        admin_ids = get_admin_ids()
+    except Exception:
+        admin_ids = [ADMIN_ID] if ADMIN_ID else []
+    for admin_id in admin_ids:
+        try:
+            bot.send_message(
+                admin_id, report, reply_markup=reply_markup,
+                link_preview_options=types.LinkPreviewOptions(is_disabled=True),
+            )
+        except Exception as exc:
+            logger.warning("Could not send operation report to admin %s (%s)", admin_id, type(exc).__name__)
+
+
 def _discount_row(code):
     if not code:
         return None
@@ -620,7 +674,7 @@ def set_pending_discount(user_id, code):
     return True, f"کد تخفیف {row['code']} برای خرید بعدی شما ذخیره شد."
 
 
-def _calculate_pending_discount(conn, user_id, base_price):
+def _calculate_pending_discount(conn, user_id, base_price, *, clear_expired=True):
     user = conn.execute("SELECT pending_discount_code FROM users WHERE id = ?", (int(user_id),)).fetchone()
     code = user['pending_discount_code'] if user else None
     if not code:
@@ -628,7 +682,8 @@ def _calculate_pending_discount(conn, user_id, base_price):
     row = conn.execute("SELECT * FROM discount_codes WHERE code = ? COLLATE NOCASE", (code,)).fetchone()
     now_ts = int(time.time())
     if not row or not int(row['active'] or 0) or (row['expires_at'] and int(row['expires_at']) <= now_ts):
-        conn.execute("UPDATE users SET pending_discount_code = NULL WHERE id = ?", (int(user_id),))
+        if clear_expired:
+            conn.execute("UPDATE users SET pending_discount_code = NULL WHERE id = ?", (int(user_id),))
         return None, 0, int(base_price)
     if int(base_price) < int(row['min_purchase'] or 0):
         return None, 0, int(base_price)
@@ -868,13 +923,16 @@ def _channel_membership_ok(user_id):
         return True, None
     channel = get_db_setting('required_channel', '')
     if not channel or not channel.strip():
-        return False, "کانال اجباری هنوز توسط مدیریت تنظیم نشده است."
+        report_operation_error("بررسی عضویت اجباری", RuntimeError("کانال تنظیم نشده است"), user_id=user_id)
+        return False, "امکان بررسی عضویت کانال وجود ندارد؛ به پشتیبانی اطلاع دهید."
     channel_id = _required_channel_id(channel)
     if channel_id is None:
-        logger.warning('Required channel does not contain a valid chat ID or public username')
+        report_operation_error("بررسی عضویت اجباری", ValueError("شناسه کانال معتبر نیست"), user_id=user_id)
         return False, "امکان بررسی عضویت کانال وجود ندارد؛ به پشتیبانی اطلاع دهید."
     member, error = _lookup_channel_member(channel_id, user_id)
     if error:
+        report_operation_error("استعلام عضویت کانال از تلگرام", RuntimeError(error), user_id=user_id,
+                               context=f"کانال: {channel_id}")
         return False, "امکان بررسی عضویت کانال وجود ندارد؛ به پشتیبانی اطلاع دهید."
     if member.status in ('member', 'administrator', 'creator') or (
         member.status == 'restricted' and member.is_member
@@ -1389,9 +1447,8 @@ def _validate_custom_service_name(value):
         return None, 'نام باید ۳ تا ۴۰ کاراکتر و فقط شامل حروف انگلیسی، عدد، نقطه، خط تیره یا _ باشد.'
     conn = _db_connect(); exists_local = conn.execute('SELECT 1 FROM transactions WHERE service_email=? UNION SELECT 1 FROM linked_services WHERE email=?', (value, value)).fetchone(); conn.close()
     if exists_local: return None, 'این نام قبلاً در ربات استفاده شده است.'
-    try:
-        if _get_client_data(value, _xui_headers(), _xui_proxies()): return None, 'این نام در پنل 3x-ui وجود دارد؛ نام دیگری انتخاب کنید.'
-    except Exception as e: return None, f'امکان بررسی نام در پنل وجود ندارد: {str(e)[:200]}'
+    if _get_client_data(value, _xui_headers(), _xui_proxies()):
+        return None, 'این نام قبلاً استفاده شده است. نام دیگری انتخاب کنید.'
     return value, None
 
 
@@ -1569,31 +1626,35 @@ def show_plans(message):
     markup = types.InlineKeyboardMarkup(row_width=1)
     plan_lines = []
     active_plans = get_active_plans()
+    prices = festival_prices(user_id, active_plans)
     for info in active_plans:
         plan_id = int(info['id'])
+        offer = prices.get(plan_id)
+        price = offer[0] if offer else info['price']
         volume_text = "نامحدود" if float(info['volume'] or 0) <= 0 else f"{float(info['volume']):g} گیگ"
         ip_text = f"{int(info['ip_limit'])} کاربر/IP" if int(info['ip_limit']) > 0 else "بدون IP Limit"
         plan_lines.append(
-            f"• **{info['name']}**\n  💵 `{info['price']:,}` تومان | 📦 {volume_text} | 📅 {int(info['days'])} روز | 👥 {ip_text}"
+            f"• <b>{escape(info['name'])}</b>\n  💵 <b>{price:,}</b> تومان | 📦 {volume_text} | 📅 {int(info['days'])} روز | 👥 {ip_text}"
+            + (f"\n  🎉 {escape(offer[1])} · قیمت عادی {info['price']:,} تومان" if offer else "")
         )
         markup.add(types.InlineKeyboardButton(
-            text=f"💳 خرید {info['name']} — {info['price']:,}",
+            text=f"💳 خرید {info['name']} — {price:,}",
             callback_data=f"buy:{plan_id}"
         ))
-        if balance >= info['price']:
+        if balance >= price:
             markup.add(types.InlineKeyboardButton(
                 text=f"👛 پرداخت از کیف پول — {info['name']}",
-                callback_data=f"walletbuy:{plan_id}"
+                callback_data=festivals.wallet_callback(f"walletbuy:{plan_id}", offer),
             ))
     if not active_plans:
         bot.send_message(message.chat.id, "⛔️ در حال حاضر پلن فعالی برای فروش وجود ندارد.", reply_markup=main_menu())
         return
     bot.send_message(
         message.chat.id,
-        f"🛒 **لیست پلان‌های SpeedPing**\n\n" + "\n\n".join(plan_lines) +
-        f"\n\n👛 موجودی کیف پول شما: `{balance:,} تومان`\n\n💡 تعداد کاربر هر پلن همان IP Limit سرویس روی پنل Sanaei است.",
+        "🛒 <b>پلان‌های فروشگاه</b>\n\n" + "\n\n".join(plan_lines) +
+        f"\n\n👛 موجودی کیف پول شما: <code>{balance:,}</code> تومان\n\n💡 تعداد کاربر هر پلن همان IP Limit سرویس است.",
         reply_markup=markup,
-        parse_mode="Markdown"
+        parse_mode="HTML"
     )
 
 
@@ -1723,17 +1784,14 @@ def request_free_trial(message):
     )
     generate_trial_xui_config(user_id, trial_email)
 
-def _release_stale_checkouts(user_id=None):
-    cutoff = int(time.time()) - 3600
-    conn = _db_connect()
-    if user_id is None:
-        rows = conn.execute("SELECT id FROM transactions WHERE status='AWAITING_RECEIPT' AND created_at < ?", (cutoff,)).fetchall()
-    else:
-        rows = conn.execute("SELECT id FROM transactions WHERE user_id=? AND status='AWAITING_RECEIPT' AND created_at < ?", (int(user_id), cutoff)).fetchall()
+def _release_stale_checkouts(conn, user_id, now):
+    rows = conn.execute(
+        "SELECT id FROM transactions WHERE user_id=? AND status='AWAITING_RECEIPT' AND created_at<?",
+        (int(user_id), now - festivals.CHECKOUT_TTL),
+    ).fetchall()
     for row in rows:
         conn.execute("UPDATE transactions SET status='CANCELLED', last_error='checkout expired' WHERE id=?", (int(row['id']),))
         conn.execute("UPDATE discount_redemptions SET status='RELEASED' WHERE tx_id=? AND status='RESERVED'", (int(row['id']),))
-    conn.commit(); conn.close()
 
 
 def _product_snapshot(plan):
@@ -1747,67 +1805,86 @@ def _product_snapshot(plan):
     }
 
 
-def _create_checkout_transaction(user_id, plan, payment_method, kind='NEW', target_service_email=None, extra_volume_gb=0):
-    plan = _product_snapshot(plan)
-    _release_stale_checkouts(user_id)
-    conn = _db_connect()
+def festival_prices(user_id, plans, kind='NEW'):
+    """Preview prices that include an eligible festival discount."""
+    now = int(time.time())
+    prices = {}
+    with closing(_db_connect()) as conn, conn:
+        conn.execute("BEGIN")
+        offers = festivals.eligible_offers(conn, user_id, kind, now)
+        for plan in plans:
+            price = int(plan['price'])
+            amount, offer = festivals.best_offer(offers, price)
+            if offer:
+                _, coupon_amount, _ = _calculate_pending_discount(conn, user_id, price, clear_expired=False)
+                if amount > coupon_amount:
+                    prices[plan['id']] = (price - amount, offer['title'])
+    return prices
+
+
+def _create_checkout_transaction(user_id, plan, payment_method, kind='NEW', target_service_email=None,
+                                 extra_volume_gb=0, maximum_price=None):
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        code, discount_amount, final_price = _calculate_pending_discount(conn, int(user_id), int(plan['price']))
-        wallet_used = final_price if payment_method == 'WALLET' else 0
-        cash_amount = final_price if payment_method == 'CARD' else 0
-        if payment_method == 'WALLET':
-            row = conn.execute("SELECT balance FROM users WHERE id = ?", (int(user_id),)).fetchone()
-            balance = int(row['balance'] or 0) if row else 0
-            if balance < final_price:
-                conn.rollback()
-                return None, f"موجودی کافی نیست. موجودی فعلی: {balance:,} تومان"
-        status = 'PROCESSING' if payment_method == 'WALLET' else 'AWAITING_RECEIPT'
-        now_ts = int(time.time())
-        cur = conn.execute(
-            """INSERT INTO transactions
-               (user_id, photo_id, plan_id, status, price, payment_method, wallet_used, cash_amount, created_at,
-                service_email, kind, plan_name_snapshot, plan_days_snapshot, plan_volume_gb_snapshot,
-                plan_ip_limit_snapshot, discount_code, discount_amount, extra_volume_gb)
-               VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (int(user_id), int(plan['plan_id']), status, int(final_price), payment_method, int(wallet_used), int(cash_amount), now_ts,
-             target_service_email, kind, plan['name'], int(plan['days']), float(plan['volume']), int(plan['ip_limit']),
-             code, int(discount_amount), float(extra_volume_gb or 0))
-        )
-        tx_id = int(cur.lastrowid)
-        if kind == 'NEW' and not target_service_email:
-            username_mode = get_db_setting('service_username_mode', 'telegram_tx')
-            if username_mode == 'random':
-                service_email = f"speedping_{secrets.token_hex(6)}"
-            else:
-                service_email = f"speedping_{int(user_id)}_{tx_id}"
-            conn.execute("UPDATE transactions SET service_email = ? WHERE id = ?", (service_email, tx_id))
-        if code and discount_amount > 0:
-            _reserve_discount(conn, int(user_id), tx_id, code, discount_amount)
-        if payment_method == 'WALLET':
-            row = conn.execute("SELECT balance FROM users WHERE id = ?", (int(user_id),)).fetchone()
-            balance = int(row['balance'] or 0)
-            new_balance = balance - final_price
-            conn.execute("UPDATE users SET balance = ? WHERE id = ?", (new_balance, int(user_id)))
-            conn.execute(
-                """INSERT INTO wallet_transactions
-                   (user_id, amount, balance_after, type, description, related_tx_id, unique_key, created_at)
-                   VALUES (?, ?, ?, 'PURCHASE', ?, ?, ?, ?)""",
-                (int(user_id), -int(final_price), new_balance, f"{kind}: {plan['name']}", tx_id, f"wallet_purchase:{tx_id}", now_ts)
+        plan = _product_snapshot(plan)
+        with closing(_db_connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now_ts = int(time.time())
+            _release_stale_checkouts(conn, user_id, now_ts)
+            code, discount_amount, final_price = _calculate_pending_discount(conn, user_id, plan['price'])
+            offers = festivals.eligible_offers(conn, user_id, kind, now_ts)
+            festival_amount, offer = festivals.best_offer(offers, plan['price'])
+            festival_id = festival_title = None
+            if festival_amount > discount_amount:
+                festival_id, festival_title = offer['id'], offer['title']
+                code, discount_amount, final_price = None, festival_amount, plan['price'] - festival_amount
+            wallet_payment = payment_method == 'WALLET'
+            if wallet_payment:
+                if maximum_price is not None and final_price > maximum_price:
+                    return None, "قیمت تغییر کرده است. برای دیدن مبلغ جدید، فهرست را دوباره باز کنید."
+                row = conn.execute("SELECT balance FROM users WHERE id=?", (user_id,)).fetchone()
+                balance = int(row['balance'] or 0) if row else 0
+                if row is None or balance < final_price:
+                    return None, f"موجودی کافی نیست. موجودی فعلی: {balance:,} تومان"
+            cur = conn.execute(
+                """INSERT INTO transactions
+                   (user_id, plan_id, status, price, payment_method, wallet_used, cash_amount, created_at,
+                    service_email, kind, plan_name_snapshot, plan_days_snapshot, plan_volume_gb_snapshot,
+                    plan_ip_limit_snapshot, discount_code, discount_amount, extra_volume_gb, festival_id, festival_title)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (user_id, plan['plan_id'], 'PROCESSING' if wallet_payment else 'AWAITING_RECEIPT',
+                 final_price, payment_method, final_price if wallet_payment else 0,
+                 final_price if payment_method == 'CARD' else 0, now_ts, target_service_email, kind,
+                 plan['name'], plan['days'], plan['volume'], plan['ip_limit'], code, discount_amount,
+                 float(extra_volume_gb or 0), festival_id, festival_title)
             )
-        conn.commit()
+            tx_id = int(cur.lastrowid)
+            if kind == 'NEW' and not target_service_email:
+                username_mode = get_db_setting('service_username_mode', 'telegram_tx')
+                suffix = secrets.token_hex(6) if username_mode == 'random' else f"{user_id}_{tx_id}"
+                conn.execute("UPDATE transactions SET service_email=? WHERE id=?", (f"speedping_{suffix}", tx_id))
+            if code and discount_amount > 0:
+                _reserve_discount(conn, user_id, tx_id, code, discount_amount)
+            if wallet_payment:
+                new_balance = balance - final_price
+                conn.execute("UPDATE users SET balance=? WHERE id=?", (new_balance, user_id))
+                conn.execute(
+                    """INSERT INTO wallet_transactions
+                       (user_id, amount, balance_after, type, description, related_tx_id, unique_key, created_at)
+                       VALUES (?, ?, ?, 'PURCHASE', ?, ?, ?, ?)""",
+                    (user_id, -final_price, new_balance, f"{kind}: {plan['name']}", tx_id,
+                     f"wallet_purchase:{tx_id}", now_ts),
+                )
         return {
             'tx_id': tx_id,
-            'price': int(final_price),
-            'discount': int(discount_amount),
+            'price': final_price,
+            'discount': discount_amount,
             'discount_code': code,
+            'festival_title': festival_title,
             'name': plan['name'],
         }, None
-    except Exception as e:
-        conn.rollback()
-        return None, str(e)
-    finally:
-        conn.close()
+    except Exception as exc:
+        report_operation_error("ثبت سفارش", exc, user_id=user_id, context=f"عملیات: {kind} | پرداخت: {payment_method}")
+        return None, CHECKOUT_ERROR
 
 
 def _checkout_caption(tx_id):
@@ -1818,14 +1895,14 @@ def _checkout_caption(tx_id):
         return "تراکنش نامعتبر"
     kind_names = {'NEW': 'خرید سرویس', 'RENEWAL': 'تمدید سرویس', 'VOLUME': 'خرید حجم اضافه'}
     return (
-        f"🔔 **{kind_names.get(tx['kind'], 'تراکنش')} جدید!**\n\n"
-        f"👤 کاربر: `{int(tx['user_id'])}`\n"
-        f"📦 مورد: {tx['plan_name_snapshot'] or '-'}\n"
-        f"💵 مبلغ: **{int(tx['price'] or 0):,} تومان**\n"
-        f"🎟 تخفیف: **{int(tx['discount_amount'] or 0):,} تومان**"
-        + (f" (`{tx['discount_code']}`)" if tx['discount_code'] else "") + "\n"
-        f"✉️ سرویس: `{tx['service_email'] or '-'}`\n"
-        f"🆔 کد تراکنش: `{int(tx['id'])}`"
+        f"🔔 <b>{kind_names.get(tx['kind'], 'تراکنش')} جدید</b>\n\n"
+        f"👤 کاربر: <code>{int(tx['user_id'])}</code>\n"
+        f"📦 مورد: {escape(tx['plan_name_snapshot'] or '-')}\n"
+        f"💵 مبلغ: <b>{int(tx['price'] or 0):,} تومان</b>\n"
+        f"🎟 تخفیف: <b>{int(tx['discount_amount'] or 0):,} تومان</b>"
+        + (f" ({escape(tx['festival_title'] or tx['discount_code'])})" if tx['festival_title'] or tx['discount_code'] else "")
+        + f"\n✉️ سرویس: <code>{escape(tx['service_email'] or '-')}</code>\n"
+        f"🆔 کد تراکنش: <code>{int(tx['id'])}</code>"
     )
 
 
@@ -1836,28 +1913,42 @@ def _send_receipt_to_admins(tx_id, photo_id):
         types.InlineKeyboardButton("❌ رد فیش", callback_data=f"admin:reject:{tx_id}")
     )
     caption = _checkout_caption(tx_id)
+    sent = False
     for admin_id in get_admin_ids():
         try:
-            bot.send_photo(admin_id, photo_id, caption=caption, reply_markup=markup, parse_mode="Markdown")
-        except Exception:
-            continue
+            bot.send_photo(admin_id, photo_id, caption=caption, reply_markup=markup, parse_mode="HTML")
+            sent = True
+        except Exception as exc:
+            logger.warning("Could not send receipt #%s to admin %s (%s)", tx_id, admin_id, type(exc).__name__)
+    if not sent:
+        report_operation_error(
+            "ارسال فیش برای بررسی", RuntimeError("عکس فیش به هیچ ادمینی تحویل نشد"),
+            context=f"تراکنش: {tx_id}",
+        )
 
 
 def _start_card_checkout(chat_id, user_id, plan, kind='NEW', target_service_email=None, extra_volume_gb=0):
     result, error = _create_checkout_transaction(user_id, plan, 'CARD', kind, target_service_email, extra_volume_gb)
     if not result:
-        bot.send_message(chat_id, f"❌ خطا در ایجاد تراکنش: {error}", reply_markup=main_menu())
+        bot.send_message(chat_id, f"❌ {error}", reply_markup=main_menu())
         return
     card_num = get_db_setting('card_number')
     card_holder = get_db_setting('card_holder')
     bank_name = get_db_setting('bank_name')
     card_photo = get_db_setting('card_photo', '').strip()
-    discount_line = f"\n🎟 تخفیف اعمال‌شده: **{result['discount']:,} تومان**" if result['discount'] else ""
+    discount_line = f"\n🎟 تخفیف اعمال‌شده: <b>{result['discount']:,} تومان</b>" if result['discount'] else ""
+    if result['festival_title']:
+        discount_line += f"\n🎉 جشنواره: {escape(result['festival_title'])}"
+    receipt_instructions = (
+        "پس از واریز، حداکثر تا یک ساعت عکس فیش را ارسال کنید."
+        if result['festival_title'] else "پس از واریز، فقط عکس فیش را ارسال کنید."
+    )
     caption_text = (
-        f"💵 **{result['name']}**\n\n"
-        f"💳 مبلغ قابل پرداخت: **{result['price']:,} تومان**{discount_line}\n\n"
-        f"🏦 بانک: *{bank_name}*\n💳 شماره کارت:\n`{card_num}`\n👤 به نام: *{card_holder}*\n\n"
-        f"🆔 تراکنش: `{result['tx_id']}`\n📸 پس از واریز، فقط عکس فیش را ارسال کنید."
+        f"💵 <b>{escape(result['name'])}</b>\n\n"
+        f"💳 مبلغ قابل پرداخت: <b>{result['price']:,} تومان</b>{discount_line}\n\n"
+        f"🏦 بانک: {escape(bank_name)}\n💳 شماره کارت:\n<code>{escape(card_num)}</code>\n"
+        f"👤 به نام: {escape(card_holder)}\n\n"
+        f"🆔 تراکنش: <code>{result['tx_id']}</code>\n📸 {receipt_instructions}"
     )
     msg = None
     if card_photo:
@@ -1866,7 +1957,7 @@ def _start_card_checkout(chat_id, user_id, plan, kind='NEW', target_service_emai
                 chat_id,
                 card_photo,
                 caption=caption_text,
-                parse_mode="Markdown",
+                parse_mode="HTML",
                 reply_markup=back_menu()
             )
         except Exception:
@@ -1875,38 +1966,52 @@ def _start_card_checkout(chat_id, user_id, plan, kind='NEW', target_service_emai
         msg = bot.send_message(
             chat_id,
             caption_text,
-            parse_mode="Markdown",
+            parse_mode="HTML",
             reply_markup=back_menu()
         )
     bot.register_next_step_handler(msg, process_receipt, result['tx_id'])
 
 
-def _start_wallet_checkout(call, plan, kind='NEW', target_service_email=None, extra_volume_gb=0):
-    result, error = _create_checkout_transaction(call.from_user.id, plan, 'WALLET', kind, target_service_email, extra_volume_gb)
+def _start_wallet_checkout(call, plan, kind='NEW', target_service_email=None, extra_volume_gb=0, maximum_price=None):
+    result, error = _create_checkout_transaction(
+        call.from_user.id, plan, 'WALLET', kind, target_service_email, extra_volume_gb, maximum_price
+    )
     if not result:
         bot.answer_callback_query(call.id, error or "خطا در خرید کیف پول", show_alert=True)
         return
-    bot.answer_callback_query(call.id, "پرداخت از کیف پول ثبت شد ✅")
-    bot.send_message(
-        call.from_user.id,
-        f"👛 مبلغ **{result['price']:,} تومان** از کیف پول شما کسر شد.\n⚡️ عملیات در حال انجام است...\n🆔 تراکنش: `{result['tx_id']}`",
-        parse_mode="Markdown", reply_markup=main_menu()
-    )
-    finalize_service_transaction(result['tx_id'])
+    _confirm_wallet_checkout(call.from_user.id, result, callback_id=call.id)
 
 
-def _ask_service_name_for_purchase(call, plan, payment_method):
+def _confirm_wallet_checkout(chat_id, result, callback_id=None):
+    tx_id = result['tx_id']
+    try:
+        if callback_id:
+            bot.answer_callback_query(callback_id, "پرداخت از کیف پول ثبت شد ✅")
+        festival_line = f"\n🎉 جشنواره: {escape(result['festival_title'])}" if result['festival_title'] else ""
+        bot.send_message(
+            chat_id,
+            f"👛 مبلغ <b>{result['price']:,} تومان</b> از کیف پول شما کسر شد."
+            f"{festival_line}\n⚡️ عملیات در حال انجام است...\n🆔 تراکنش: <code>{tx_id}</code>",
+            parse_mode="HTML", reply_markup=main_menu(),
+        )
+    except Exception as exc:
+        report_operation_error("تأیید پرداخت کیف پول در تلگرام", exc, context=f"تراکنش: {tx_id}")
+    finalize_service_transaction(tx_id)
+
+
+def _ask_service_name_for_purchase(call, plan, payment_method, maximum_price=None):
     if not custom_service_names_enabled():
         if payment_method == 'CARD':
             bot.answer_callback_query(call.id)
             _start_card_checkout(call.message.chat.id, call.from_user.id, plan)
         else:
-            _start_wallet_checkout(call, plan)
+            _start_wallet_checkout(call, plan, maximum_price=maximum_price)
         return
     m = types.InlineKeyboardMarkup(row_width=1)
+    suffix = f":{maximum_price}" if maximum_price is not None else ""
     m.add(
-        types.InlineKeyboardButton("⚡ نام خودکار", callback_data=f"name:auto:{payment_method.lower()}:{plan['id']}"),
-        types.InlineKeyboardButton("✏️ انتخاب نام دلخواه", callback_data=f"name:custom:{payment_method.lower()}:{plan['id']}")
+        types.InlineKeyboardButton("⚡ نام خودکار", callback_data=f"name:auto:{payment_method.lower()}:{plan['id']}{suffix}"),
+        types.InlineKeyboardButton("✏️ انتخاب نام دلخواه", callback_data=f"name:custom:{payment_method.lower()}:{plan['id']}{suffix}")
     )
     bot.answer_callback_query(call.id)
     bot.send_message(
@@ -1929,88 +2034,128 @@ def handle_buy_plan(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('walletbuy:'))
 def handle_wallet_buy(call):
-    plan_id = int(call.data.split(':')[1])
-    plan = get_plan(plan_id, include_inactive=False)
+    _, plan_id, *quoted_price = call.data.split(':')
+    plan = get_plan(int(plan_id), include_inactive=False)
     if not plan:
         bot.answer_callback_query(call.id, "پلن نامعتبر یا غیرفعال است.", show_alert=True); return
     if not purchase_gate(call.from_user.id):
         bot.answer_callback_query(call.id, "ابتدا شرایط خرید را تکمیل کنید.", show_alert=True); return
-    _ask_service_name_for_purchase(call, plan, 'WALLET')
+    _ask_service_name_for_purchase(call, plan, 'WALLET', int(quoted_price[0]) if quoted_price else None)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('name:auto:'))
 def auto_name_purchase(call):
-    _, _, method, pid = call.data.split(':')
+    _, _, method, pid, *quoted_price = call.data.split(':')
     plan = get_plan(int(pid), include_inactive=False)
     if not plan:
         bot.answer_callback_query(call.id, 'پلن نامعتبر است.', show_alert=True); return
+    if not purchase_gate(call.from_user.id):
+        bot.answer_callback_query(call.id, "ابتدا شرایط خرید را تکمیل کنید.", show_alert=True); return
     if method == 'card':
         bot.answer_callback_query(call.id)
         _start_card_checkout(call.from_user.id, call.from_user.id, plan)
     else:
-        _start_wallet_checkout(call, plan)
+        _start_wallet_checkout(call, plan, maximum_price=int(quoted_price[0]) if quoted_price else None)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('name:custom:'))
 def custom_name_purchase(call):
-    _, _, method, pid = call.data.split(':')
+    _, _, method, pid, *quoted_price = call.data.split(':')
     plan = get_plan(int(pid), include_inactive=False)
     if not plan:
         bot.answer_callback_query(call.id, 'پلن نامعتبر است.', show_alert=True); return
+    if not purchase_gate(call.from_user.id):
+        bot.answer_callback_query(call.id, "ابتدا شرایط خرید را تکمیل کنید.", show_alert=True); return
     bot.answer_callback_query(call.id)
     msg = bot.send_message(
         call.from_user.id,
         "✏️ نام دلخواه سرویس را بفرستید.\nمثال: `shayan-phone`\n\nفقط حروف انگلیسی، عدد، `.`, `_`, `-` و ۳ تا ۴۰ کاراکتر.",
         parse_mode='Markdown', reply_markup=back_menu()
     )
-    bot.register_next_step_handler(msg, process_custom_service_name, int(pid), method)
+    bot.register_next_step_handler(
+        msg, process_custom_service_name, int(pid), method, int(quoted_price[0]) if quoted_price else None
+    )
 
 
-def process_custom_service_name(message, plan_id, method):
+def process_custom_service_name(message, plan_id, method, maximum_price=None):
     if message.text == "🔙 بازگشت به منوی اصلی":
         go_to_main_menu(message); return
     plan = get_plan(int(plan_id), include_inactive=False)
     if not plan:
         bot.send_message(message.chat.id, '❌ پلن دیگر فعال نیست.', reply_markup=main_menu()); return
-    name, error = _validate_custom_service_name(message.text)
+    uid = message.from_user.id
+    if not purchase_gate(uid):
+        return
+    try:
+        name, error = _validate_custom_service_name(message.text)
+    except Exception as exc:
+        report_operation_error("بررسی نام سرویس در خرید", exc, user_id=uid, context=f"پلان: {plan_id}")
+        bot.send_message(
+            message.chat.id,
+            "❌ بررسی نام سرویس فعلاً ممکن نیست. لطفاً کمی بعد دوباره تلاش کنید.",
+            reply_markup=main_menu(),
+        )
+        return
     if error:
         retry = bot.send_message(message.chat.id, f'❌ {error}\n\nنام دیگری بفرستید:', reply_markup=back_menu())
-        bot.register_next_step_handler(retry, process_custom_service_name, plan_id, method); return
+        bot.register_next_step_handler(retry, process_custom_service_name, plan_id, method, maximum_price); return
     if method == 'card':
         _start_card_checkout(message.chat.id, message.from_user.id, plan, 'NEW', name)
     else:
-        result, err = _create_checkout_transaction(message.from_user.id, plan, 'WALLET', 'NEW', name)
+        result, err = _create_checkout_transaction(uid, plan, 'WALLET', 'NEW', name, maximum_price=maximum_price)
         if not result:
             bot.send_message(message.chat.id, f'❌ {err}', reply_markup=main_menu()); return
-        bot.send_message(
-            message.chat.id,
-            f"👛 مبلغ **{result['price']:,} تومان** از کیف پول کسر شد.\n⚡️ سرویس در حال ساخت است...",
-            parse_mode='Markdown', reply_markup=main_menu()
-        )
-        finalize_service_transaction(result['tx_id'])
+        _confirm_wallet_checkout(message.chat.id, result)
 
 
 def process_receipt(message, tx_id):
-    conn = _db_connect()
-    tx = conn.execute("SELECT * FROM transactions WHERE id = ? AND user_id = ?", (int(tx_id), int(message.from_user.id))).fetchone()
-    if not tx or tx['status'] != 'AWAITING_RECEIPT':
-        conn.close()
+    uid = int(message.from_user.id)
+    cancel = message.text == "🔙 بازگشت به منوی اصلی"
+    photo_id = message.photo[-1].file_id if message.photo else None
+    try:
+        with closing(_db_connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            tx = conn.execute(
+                "SELECT status, festival_id, created_at, last_error FROM transactions WHERE id=? AND user_id=?",
+                (tx_id, uid),
+            ).fetchone()
+            awaiting = bool(tx and tx['status'] == 'AWAITING_RECEIPT')
+            cutoff = int(time.time()) - festivals.CHECKOUT_TTL
+            expired = bool(tx and (
+                tx['last_error'] == 'checkout expired'
+                or (awaiting and tx['festival_id'] and tx['created_at'] < cutoff)
+            ))
+            if awaiting and (cancel or expired):
+                conn.execute(
+                    "UPDATE transactions SET status='CANCELLED', last_error=? WHERE id=?",
+                    ('checkout expired' if expired else None, tx_id),
+                )
+                conn.execute("UPDATE discount_redemptions SET status='RELEASED' WHERE tx_id=? AND status='RESERVED'", (tx_id,))
+            elif awaiting and photo_id:
+                conn.execute("UPDATE transactions SET photo_id=?, status='PENDING' WHERE id=?", (photo_id, tx_id))
+    except Exception as exc:
+        report_operation_error("ثبت فیش پرداخت", exc, user_id=uid, context=f"تراکنش: {tx_id}")
+        bot.send_message(message.chat.id, "❌ در حال حاضر امکان ثبت فیش نیست. لطفاً با پشتیبانی تماس بگیرید.",
+                         reply_markup=main_menu())
+        return
+    if cancel:
+        go_to_main_menu(message)
+        return
+    if expired:
+        bot.send_message(
+            message.chat.id,
+            f"❌ مهلت ارسال فیش تمام شده است. اگر واریز کرده‌اید، شمارهٔ سفارش {tx_id} را به پشتیبانی بدهید.",
+            reply_markup=main_menu(),
+        )
+        return
+    if not awaiting:
         bot.send_message(message.chat.id, "❌ این تراکنش معتبر نیست یا قبلاً ثبت شده است.", reply_markup=main_menu()); return
-    if message.text == "🔙 بازگشت به منوی اصلی":
-        conn.execute("UPDATE transactions SET status='CANCELLED' WHERE id=?", (int(tx_id),))
-        conn.execute("UPDATE discount_redemptions SET status='RELEASED' WHERE tx_id=? AND status='RESERVED'", (int(tx_id),))
-        conn.commit(); conn.close()
-        go_to_main_menu(message); return
-    if not message.photo:
-        conn.close()
+    if not photo_id:
         retry_msg = bot.send_message(message.chat.id, "❌ فقط عکس یا اسکرین‌شات فیش را ارسال کنید. تراکنش شما هنوز باز است.", reply_markup=back_menu())
         bot.register_next_step_handler(retry_msg, process_receipt, tx_id)
         return
-    photo_id = message.photo[-1].file_id
-    conn.execute("UPDATE transactions SET photo_id=?, status='PENDING' WHERE id=?", (photo_id, int(tx_id)))
-    conn.commit(); conn.close()
-    bot.send_message(message.chat.id, "✅ فیش دریافت شد و برای مدیریت ارسال شد. پس از تأیید، عملیات به‌صورت خودکار انجام می‌شود.", reply_markup=main_menu())
     _send_receipt_to_admins(tx_id, photo_id)
+    bot.send_message(message.chat.id, "✅ فیش شما ثبت شد و در انتظار بررسی است. پس از تأیید، عملیات به‌صورت خودکار انجام می‌شود.", reply_markup=main_menu())
 
 
 # --- ACCOUNT SECTION ---
@@ -2140,8 +2285,13 @@ def process_existing_service_claim(message):
         bot.send_message(message.chat.id, '❌ نام کلاینت نامعتبر است.', reply_markup=main_menu()); return
     try:
         client = _get_client_data(email, _xui_headers(), _xui_proxies())
-    except Exception as e:
-        bot.send_message(message.chat.id, f'❌ پنل قابل استعلام نیست: {str(e)[:200]}', reply_markup=main_menu()); return
+    except Exception as exc:
+        report_operation_error("استعلام برای اتصال سرویس موجود", exc, user_id=message.from_user.id)
+        bot.send_message(
+            message.chat.id, "❌ بررسی سرویس برای اتصال به حساب فعلاً ممکن نیست. لطفاً کمی بعد دوباره تلاش کنید.",
+            reply_markup=main_menu(),
+        )
+        return
     if not client:
         bot.send_message(message.chat.id, '❌ چنین کلاینتی روی پنل پیدا نشد.', reply_markup=main_menu()); return
     uid = int(message.from_user.id)
@@ -2183,19 +2333,19 @@ def handle_view_trial_status(call):
 
 
 def send_xui_status(user_id, user_email, service_tx_id=None):
-    
-    headers = _xui_headers()
-    request_proxies = {'http': 'http://127.0.0.1:10808', 'https': 'http://127.0.0.1:10808'} if DEVELOPMENT_MODE else None
-    
     try:
+        headers = _xui_headers()
+        request_proxies = _xui_proxies()
         client_data = _get_client_data(user_email, headers, request_proxies)
         
         traffic_url = _xui_url(f"panel/api/clients/traffic/{quote(str(user_email), safe='')}")
         traffic_res = requests.get(traffic_url, headers=headers, proxies=request_proxies, timeout=15, verify=not DEVELOPMENT_MODE)
         traffic_body = _safe_json(traffic_res)
-        traffic_data = traffic_body.get("obj") if traffic_res.status_code == 200 and traffic_body.get("success") else {}
-        if not isinstance(traffic_data, dict):
-            traffic_data = {}
+        traffic_data = traffic_body.get("obj")
+        if (traffic_res.status_code != 200 or not traffic_body.get("success") or "obj" not in traffic_body
+                or (traffic_data is not None and not isinstance(traffic_data, dict))):
+            raise RuntimeError(_xui_response_error(traffic_res, "خطا در استعلام مصرف از پنل"))
+        traffic_data = traffic_data or {}
         
         data = {**client_data, **traffic_data}
         if data:
@@ -2203,9 +2353,10 @@ def send_xui_status(user_id, user_email, service_tx_id=None):
         
         if data:
             enable_status = "🟢 فعال" if data.get("enable", True) else "🔴 غیرفعال"
-            bytes_up = data.get("up", 0)
-            bytes_down = data.get("down", 0)
-            used_gb = (bytes_up + bytes_down) / (1024 * 1024 * 1024)
+            used_bytes = (data.get("up") or 0) + (data.get("down") or 0)
+            if "up" not in data and "down" not in data:
+                used_bytes = client_data.get("usedTraffic")
+            used = f"{used_bytes / 1024**3:.2f} GB" if used_bytes is not None else "هنوز ثبت نشده"
             
             total_bytes = data.get("total", 0) or data.get("totalGB", 0)
             total_str = "نامحدود" if total_bytes == 0 else f"{total_bytes / (1024*1024*1024):.2f} گیگابایت"
@@ -2225,20 +2376,18 @@ def send_xui_status(user_id, user_email, service_tx_id=None):
                 hours = int((diff_seconds % 86400) // 3600)
                 time_left_str = f"⏳ {days} روز و {hours} ساعت باقی‌مانده"
                 
-            sub_id = _get_client_subscription_id(user_email, headers, request_proxies, data)
-            if not sub_id:
-                sub_id = "error_id"
+            sub_id = _extract_subscription_id(data)
                 
             status_text = f"📊 **گزارش وضعیت زنده سرویس SpeedPing**\n\n" \
                           f"✉️ نام کاربری: `{user_email}`\n" \
                           f"⚡️ وضعیت سرویس: {enable_status}\n" \
-                          f"📥 حجم مصرف شده: `{used_gb:.2f} GB`\n" \
+                          f"📥 حجم مصرف‌شده: `{used}`\n" \
                           f"📤 سقف حجم اکانت: `{total_str}`\n" \
                           f"📅 مهلت اعتبار: **{time_left_str}**\n"
                           
             markup = types.InlineKeyboardMarkup()
             # ⚠️ فیکس شد: استفاده از کاراکتر | برای حل تداخل دکمه با خط تیره ایمیل‌ها
-            if sub_id != "error_id":
+            if sub_id:
                 markup.row(
                     types.InlineKeyboardButton(text="🌐 لینک سابسکریپشن", callback_data=f"getlinks:sub:{sub_id}"),
                     types.InlineKeyboardButton(text="📷 QR سابسکریپشن", callback_data=f"getqr:sub:{sub_id}")
@@ -2253,9 +2402,13 @@ def send_xui_status(user_id, user_email, service_tx_id=None):
             
             bot.send_message(user_id, status_text, parse_mode="Markdown", reply_markup=markup)
         else:
-            bot.send_message(user_id, "❌ مشخصات این اکانت روی پنل سرور یافت نشد.")
-    except Exception as e:
-        bot.send_message(user_id, f"🚨 خطا در خواندن اطلاعات فنی سرور.")
+            raise LookupError("وضعیت سرویس از پنل برنگشت")
+    except Exception as exc:
+        report_operation_error(
+            "استعلام وضعیت زنده سرویس", exc, user_id=user_id,
+            context=f"سرویس: {user_email}" + (f" | تراکنش: {service_tx_id}" if service_tx_id else ""),
+        )
+        bot.send_message(user_id, f"❌ {STATUS_ERROR}")
 
 def _user_owns_service(user_id, email):
     """Authorize credentials against local ownership, never callback text alone."""
@@ -2278,7 +2431,11 @@ def _user_owns_subscription(user_id, sub_id):
     )
     data = _safe_json(response)
     clients = data.get('obj')
-    if response.status_code != 200 or not data.get('success') or not isinstance(clients, list) or not clients:
+    if _xui_client_not_found(response, data):
+        return False
+    if response.status_code != 200 or not data.get('success') or not isinstance(clients, list):
+        raise RuntimeError(_xui_response_error(response, "خطا در بررسی مالکیت اشتراک"))
+    if not clients:
         return False
     return all(
         _user_owns_service(user_id, _normalize_client_data(item).get('email', ''))
@@ -2287,14 +2444,16 @@ def _user_owns_subscription(user_id, sub_id):
 
 
 def _authorize_service_callback(call, value, subscription=False):
+    uid = int(call.from_user.id)
     try:
-        uid = int(call.from_user.id)
         # Credentials are delivered only to their owner's private conversation.
         allowed = uid == int(call.message.chat.id) and (
             _user_owns_subscription(uid, value) if subscription else _user_owns_service(uid, value)
         )
-    except Exception:
-        allowed = False
+    except Exception as exc:
+        report_operation_error("بررسی مالکیت سرویس برای دریافت لینک", exc, user_id=uid)
+        bot.answer_callback_query(call.id, LINKS_ERROR, show_alert=True)
+        return False
     if not allowed:
         bot.answer_callback_query(call.id, "دسترسی به این سرویس مجاز نیست.", show_alert=True)
     return allowed
@@ -2338,39 +2497,42 @@ def handle_account_get_links(call):
     if not _authorize_service_callback(call, param, subscription=mode == 'sub'):
         return
     user_id = call.from_user.id
-    headers = _xui_headers()
-    request_proxies = {'http': 'http://127.0.0.1:10808', 'https': 'http://127.0.0.1:10808'} if DEVELOPMENT_MODE else None
-    
-    if mode == "sub":
-        bot.answer_callback_query(call.id)
-        subscription_url = _subscription_url(param)
-        bot.send_message(user_id, f"🌐 **لینک سابسکریپشن اختصاصی شما:**\n\n```\n{subscription_url}\n```", parse_mode="Markdown")
-    elif mode == "dir":
-        bot.answer_callback_query(call.id, "در حال استخراج...")
-        client = _get_client_data(param, headers, request_proxies)
-        sid = _get_client_subscription_id(param, headers, request_proxies, client)
-        config_links = _get_delivery_links(param, sid, headers, request_proxies)
-        
-        if config_links:
-            _send_direct_configs(user_id, config_links)
+    bot.answer_callback_query(call.id)
+    try:
+        if mode == "sub":
+            subscription_url = _subscription_url(param)
+            bot.send_message(user_id, f"🌐 <b>لینک اشتراک شما</b>\n\n<pre>{escape(subscription_url)}</pre>", parse_mode="HTML")
         else:
-            bot.send_message(user_id, "❌ کانفیگ مستقیمی یافت نشد.")
+            headers, proxies = _xui_headers(), _xui_proxies()
+            client = _get_client_data(param, headers, proxies)
+            sid = _get_client_subscription_id(param, headers, proxies, client)
+            config_links = _get_delivery_links(param, sid, headers, proxies, strict=True)
+            if config_links:
+                _send_direct_configs(user_id, config_links)
+            else:
+                bot.send_message(user_id, "❌ کانفیگ مستقیمی برای این سرویس یافت نشد.")
+    except Exception as exc:
+        operation = "دریافت لینک اشتراک" if mode == "sub" else "دریافت کانفیگ مستقیم"
+        report_operation_error(operation, exc, user_id=user_id)
+        bot.send_message(user_id, f"❌ {LINKS_ERROR}")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('getqr:sub:'))
 def handle_subscription_qr(call):
     sub_id = call.data.split(':', 2)[2]
     if not _authorize_service_callback(call, sub_id, subscription=True):
         return
-    url = _subscription_url(sub_id)
-    if qrcode is None:
-        bot.answer_callback_query(call.id, "کتابخانه QR روی سرور نصب نیست.", show_alert=True)
-        return
     bot.answer_callback_query(call.id, "در حال ساخت QR...")
-    img = qrcode.make(url)
-    buf = BytesIO()
-    img.save(buf, format='PNG')
-    buf.seek(0)
-    bot.send_photo(call.from_user.id, buf, caption="📷 QR لینک Subscription شما\n\nاین QR را فقط برای دستگاه‌های خودتان استفاده کنید.")
+    try:
+        if qrcode is None:
+            raise RuntimeError("کتابخانه qrcode نصب نشده است")
+        img = qrcode.make(_subscription_url(sub_id))
+        with BytesIO() as buf:
+            img.save(buf, format='PNG')
+            buf.seek(0)
+            bot.send_photo(call.from_user.id, buf, caption="📷 QR لینک اشتراک شما\n\nاین QR را فقط برای دستگاه‌های خودتان استفاده کنید.")
+    except Exception as exc:
+        report_operation_error("ساخت یا ارسال QR اشتراک", exc, user_id=call.from_user.id)
+        bot.send_message(call.from_user.id, "❌ در حال حاضر امکان دریافت QR سرویس نیست. لطفاً کمی بعد دوباره تلاش کنید.")
 
 
 def _owned_service_tx(user_id, tx_id):
@@ -2393,15 +2555,20 @@ def service_renew_menu(call):
         bot.answer_callback_query(call.id, "ابتدا شرایط خرید را تکمیل کنید.", show_alert=True); return
     plans = get_active_plans()
     m = types.InlineKeyboardMarkup(row_width=1)
+    balance = get_user_balance(call.from_user.id)
+    prices = festival_prices(call.from_user.id, plans, 'RENEWAL')
     for plan in plans:
+        offer = prices.get(plan['id'])
+        price = offer[0] if offer else plan['price']
+        badge = "🎉 " if offer else ""
         m.add(types.InlineKeyboardButton(
-            f"💳 تمدید با {plan['name']} — {plan['price']:,} تومان",
+            f"{badge}💳 تمدید با {plan['name']} — {price:,} تومان",
             callback_data=f"renewcard:{tx_id}:{plan['id']}"
         ))
-        if get_user_balance(call.from_user.id) >= plan['price']:
+        if balance >= price:
             m.add(types.InlineKeyboardButton(
                 f"👛 کیف پول | {plan['name']}",
-                callback_data=f"renewwallet:{tx_id}:{plan['id']}"
+                callback_data=festivals.wallet_callback(f"renewwallet:{tx_id}:{plan['id']}", offer),
             ))
     bot.answer_callback_query(call.id)
     bot.send_message(call.from_user.id, "♻️ **تمدید سرویس**\n\nپلن تمدید را انتخاب کنید. تعداد کاربر/IP Limit نیز مطابق پلن انتخابی به‌روزرسانی می‌شود.", parse_mode="Markdown", reply_markup=m)
@@ -2421,13 +2588,14 @@ def renew_card_checkout(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('renewwallet:'))
 def renew_wallet_checkout(call):
-    _, tx_id, plan_id = call.data.split(':')
+    _, tx_id, plan_id, *quoted_price = call.data.split(':')
     tx = _owned_service_tx(call.from_user.id, int(tx_id))
     plan = get_plan(int(plan_id), include_inactive=False)
     if not tx or not plan:
         bot.answer_callback_query(call.id, "سرویس یا پلن نامعتبر است.", show_alert=True); return
     if not purchase_gate(call.from_user.id): return
-    _start_wallet_checkout(call, plan, 'RENEWAL', tx['service_email'])
+    _start_wallet_checkout(call, plan, 'RENEWAL', tx['service_email'],
+                           maximum_price=int(quoted_price[0]) if quoted_price else None)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('service:volume:'))
@@ -4259,12 +4427,20 @@ def _get_client_data(user_email, headers, request_proxies):
     data = _safe_json(response)
     if response.status_code == 200 and data.get("success"):
         return _normalize_client_data(data.get("obj"))
-    if response.status_code != 200 or 'success' not in data:
-        raise RuntimeError(_xui_response_error(response, "خطا در دریافت کلاینت از پنل"))
-    return {}
+    if _xui_client_not_found(response, data):
+        return {}
+    raise RuntimeError(_xui_response_error(response, "خطا در دریافت کلاینت از پنل"))
 
 
-def _get_client_links(user_email, headers, request_proxies):
+def _xui_client_not_found(response, data):
+    message = str(data.get("msg") or "").strip().lower()
+    return (
+        response.status_code in (200, 404) and data.get("success") is False
+        and message.endswith(("record not found", "client not found"))
+    )
+
+
+def _get_client_links(user_email, headers, request_proxies, *, strict=False):
     get_links_url = _xui_url(f"panel/api/clients/links/{quote(str(user_email), safe='')}")
     response = requests.get(
         get_links_url,
@@ -4276,10 +4452,12 @@ def _get_client_links(user_email, headers, request_proxies):
     data = _safe_json(response)
     if response.status_code == 200 and data.get("success"):
         return _clean_proxy_links(data.get("obj", []) or [])
+    if strict:
+        raise RuntimeError(_xui_response_error(response, "خطا در دریافت کانفیگ مستقیم از پنل"))
     return []
 
 
-def _get_sub_protocol_links(sub_id, headers, request_proxies):
+def _get_sub_protocol_links(sub_id, headers, request_proxies, *, strict=False):
     if not sub_id:
         return []
     url = _xui_url(f"panel/api/clients/subLinks/{quote(str(sub_id), safe='')}")
@@ -4287,13 +4465,23 @@ def _get_sub_protocol_links(sub_id, headers, request_proxies):
     data = _safe_json(response)
     if response.status_code == 200 and data.get('success'):
         return _clean_proxy_links(data.get('obj') or [])
+    if strict:
+        raise RuntimeError(_xui_response_error(response, "خطا در دریافت لینک‌های اشتراک از پنل"))
     return []
 
 
-def _get_delivery_links(user_email, sub_id, headers, request_proxies):
-    links = _get_client_links(user_email, headers, request_proxies)
+def _get_delivery_links(user_email, sub_id, headers, request_proxies, *, strict=False):
+    primary_error = None
+    try:
+        links = _get_client_links(user_email, headers, request_proxies, strict=strict)
+    except Exception as exc:
+        if not strict or not sub_id:
+            raise
+        primary_error, links = exc, []
     if not links and sub_id:
-        links = _get_sub_protocol_links(sub_id, headers, request_proxies)
+        links = _get_sub_protocol_links(sub_id, headers, request_proxies, strict=strict)
+    if not links and primary_error:
+        raise primary_error
     return _clean_proxy_links(links)
 
 
@@ -4455,8 +4643,8 @@ def renew_xui_service(user_id, user_email, days, volume_gb, ip_limit, plan_id=No
         _sync_client_inbounds(user_email, desired)
     try:
         _xui_assign_group(user_email, get_db_setting('xui_customers_group', 'Customers') or 'Customers')
-    except Exception as e:
-        notify_admins(f"⚠️ تمدید {user_email} انجام شد ولی Group Customers به‌روزرسانی نشد: {str(e)[:300]}")
+    except Exception as exc:
+        report_operation_error("عضویت سرویس تمدیدشده در گروه پنل", exc, user_id=user_id, context=f"سرویس: {user_email}")
     return new_expiry
 
 
@@ -4494,7 +4682,7 @@ def _mark_trial(user_id, status, error=None):
     else:
         cursor.execute(
             "UPDATE trial_services SET status = ?, last_error = ? WHERE user_id = ?",
-            (status, (str(error)[:1000] if error else None), user_id)
+            (status, (_safe_error_detail(error) if error else None), user_id)
         )
     conn.commit()
     conn.close()
@@ -4663,7 +4851,8 @@ def provision_xui_service(user_id, plan_id, tx_id, user_email):
     try:
         _xui_assign_group(user_email, get_db_setting('xui_customers_group', 'Customers') or 'Customers')
     except Exception as group_error:
-        notify_admins(f"⚠️ سرویس {user_email} ساخته شد اما Group Customers خطا داد: {str(group_error)[:350]}")
+        report_operation_error("عضویت سرویس جدید در گروه پنل", group_error, user_id=user_id,
+                               context=f"سرویس: {user_email} | تراکنش: {tx_id}")
 
     sub_id = _get_client_subscription_id(user_email, headers, request_proxies, client_data)
     config_links = _get_delivery_links(user_email, sub_id, headers, request_proxies)
@@ -4737,7 +4926,7 @@ def finalize_service_transaction(tx_id, admin_message_id=None, admin_chat_id=Non
         else:
             raise RuntimeError(f"نوع تراکنش ناشناخته: {kind}")
     except Exception as e:
-        error_text = str(e)[:1000]
+        error_text = _safe_error_detail(e)
         conn = _db_connect()
         conn.execute(
             "UPDATE transactions SET status='ISSUE', last_error=?, service_email=? WHERE id=? AND status IN ('PROCESSING','ISSUE')",
@@ -4750,9 +4939,9 @@ def finalize_service_transaction(tx_id, admin_message_id=None, admin_chat_id=Non
         # بازپرداخت خودکار فقط برای خرید NEW امن است؛ در تمدید/حجم اضافه ممکن است بخشی از عملیات روی پنل اعمال شده باشد.
         if tx['payment_method'] == 'WALLET' and kind == 'NEW':
             admin_markup.add(types.InlineKeyboardButton("↩️ بازپرداخت کیف پول", callback_data=f"admin:refund_wallet:{tx_id}"))
-        notify_admins(
-            f"🚨 **تراکنش {tx_id} نیازمند بررسی است**\n\n👤 `{user_id}`\nنوع: `{kind}`\n✉️ `{user_email}`\n⚠️ `{error_text}`",
-            parse_mode="Markdown", reply_markup=admin_markup
+        report_operation_error(
+            "اجرای سفارش روی پنل", e, user_id=user_id,
+            context=f"تراکنش: {tx_id} | عملیات: {kind} | سرویس: {user_email}", reply_markup=admin_markup,
         )
         try:
             bot.send_message(user_id, f"⚠️ پرداخت تراکنش `{tx_id}` ثبت شده اما اجرای سرویس با مشکل موقت روبه‌رو شد. مدیریت مطلع شده و پرداخت شما محفوظ است.", parse_mode="Markdown", reply_markup=main_menu())
@@ -4778,8 +4967,8 @@ def finalize_service_transaction(tx_id, admin_message_id=None, admin_chat_id=Non
         if kind == 'NEW':
             _send_guide_cta(user_id)
             _maybe_ask_acquisition_source(user_id)
-    except Exception as e:
-        notify_admins(f"⚠️ تراکنش {tx_id} APPROVED شد اما پیام تحویل/پیگیری خطا داد: {str(e)[:500]}")
+    except Exception as exc:
+        report_operation_error("تحویل سفارش تأییدشده", exc, user_id=user_id, context=f"تراکنش: {tx_id}")
 
     reward = credit_referral_commission(tx_id)
     if reward:

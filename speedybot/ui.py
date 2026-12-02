@@ -1,6 +1,7 @@
 from html import escape
 
 from . import context as C
+from . import festivals
 from .storage import backfill_categories
 
 
@@ -59,6 +60,9 @@ def admin_menu():
         (
             C.inline("🎟 کد و پاداش", callback_data="admin:rewards"),
             C.inline("🤝 همکاری در فروش", callback_data="admin:affiliate"),
+        ),
+        (
+            C.inline("🎉 جشنواره‌های فروش", callback_data="fest:admin", style_name="primary"),
         ),
         (
             C.inline("📲 راهنمای اتصال", callback_data="admin:guides"),
@@ -165,25 +169,30 @@ def send_category(chat_id, uid, cid):
     balance = int(bal[0] or 0) if bal else 0
     out = [f"🗂 <b>{escape(str(cat['name']))}</b>", "━━━━━━━━━━━━━━━━"]
     m = C.CORE.types.InlineKeyboardMarkup(row_width=1)
+    prices = C.CORE.festival_prices(uid, plans)
     for p in plans:
+        offer = prices.get(p["id"])
+        price = offer[0] if offer else int(p["price"])
+        promotion = f"\n│ 🎉 {escape(offer[1])} · قیمت عادی {int(p['price']):,} تومان" if offer else ""
         vol = "نامحدود" if float(p["volume_gb"] or 0) <= 0 else f"{float(p['volume_gb']):g} GB"
         ip = "بدون محدودیت" if int(p["ip_limit"] or 0) <= 0 else f"{int(p['ip_limit'])} IP"
         out.append(
-            f"\n📦 <b>{escape(str(p['name']))}</b>\n├ 💵 {int(p['price']):,} تومان\n├ 📅 {int(p['days'])} روز\n├ 📊 {vol}\n└ 👥 {ip}"
+            f"\n📦 <b>{escape(str(p['name']))}</b>\n├ 💵 <b>{price:,}</b> تومان{promotion}"
+            f"\n├ 📅 {int(p['days'])} روز\n├ 📊 {vol}\n└ 👥 {ip}"
         )
         m.add(
             C.inline(
-                f"🛒 خرید {p['name'][:30]} • {int(p['price']):,}",
+                f"🛒 خرید {p['name'][:30]} • {price:,}",
                 callback_data=f"buy:{p['id']}",
                 style_name="success",
                 emoji_key="buy",
             )
         )
-        if balance >= int(p["price"]):
+        if balance >= price:
             m.add(
                 C.inline(
                     f"👛 کیف پول • {p['name'][:28]}",
-                    callback_data=f"walletbuy:{p['id']}",
+                    callback_data=festivals.wallet_callback(f"walletbuy:{p['id']}", offer),
                     style_name="primary",
                 )
             )
