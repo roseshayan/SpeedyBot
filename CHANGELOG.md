@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.1.1 — 2026-12-12
+
+- Fix new plan and trial provisioning when 3x-ui returns `Obtain (record not found)` for a client that does not exist yet. Other panel errors still fail safely and are reported to administrators.
+- Keep generated customer-facing errors generic while retaining diagnostic details in administrator reports.
+- See the [5.1.1 release notes](docs/releases/RELEASE_NOTES_v5.1.1.md) for deployment and verification steps.
+
 ## 5.1.0 — 2026-12-02
 
 - Add scheduled sales festivals with percentage or fixed discounts, audience targeting, usage limits, and sales statistics.

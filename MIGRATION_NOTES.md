@@ -1,5 +1,9 @@
 # SpeedyBot migration notes
 
+# v5.1.0 → v5.1.1
+
+No database migration or panel setting change is required. This patch recognizes the `Obtain (record not found)` response returned by some 3x-ui versions as an absent client, allowing first-time purchases and trials to continue to client creation. Other panel failures remain errors. After updating, verify one trial and one paid order with a test account.
+
 ## v5.0.0 → v5.1.0
 
 Startup adds the festival table and nullable campaign fields to existing transactions. Historical orders retain their recorded amounts. No festival runs until an administrator creates one from the Control Center. [5.1.0 release notes](docs/releases/RELEASE_NOTES_v5.1.0.md)

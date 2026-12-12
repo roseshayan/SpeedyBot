@@ -4434,6 +4434,11 @@ def _get_client_data(user_email, headers, request_proxies):
 
 def _xui_client_not_found(response, data):
     message = str(data.get("msg") or "").strip().lower()
+    # 3x-ui versions may wrap the missing-record message as
+    # "Obtain (record not found)". Unwrap only that known wrapper so other
+    # panel failures still surface as errors instead of looking like a new client.
+    if message.startswith("obtain (") and message.endswith(")"):
+        message = message[len("obtain ("):-1].strip()
     return (
         response.status_code in (200, 404) and data.get("success") is False
         and message.endswith(("record not found", "client not found"))

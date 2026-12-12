@@ -220,6 +220,10 @@ class XuiAndCardTests(unittest.TestCase):
                 response.json.return_value = {"success": False, "msg": "failed: record not found"}
                 self.assertEqual(core._get_client_data("alice", {}, None), {})
                 self.assertFalse(core._user_owns_subscription(123, "missing"))
+                response.json.return_value = {"success": False, "msg": "Obtain (record not found)", "obj": None}
+                self.assertEqual(core._get_client_data("alice", {}, None), {})
+                response.json.return_value = {"success": False, "msg": "Obtain (client not found)", "obj": None}
+                self.assertEqual(core._get_client_data("alice", {}, None), {})
                 response.json.return_value = {"success": False, "msg": "database is locked"}
                 with self.assertRaises(RuntimeError):
                     core._get_client_data("alice", {}, None)
