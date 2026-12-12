@@ -1,7 +1,8 @@
 # Release archive
 
-Current release: [5.1.0](RELEASE_NOTES_v5.1.0.md).
+Current release: [5.1.1](RELEASE_NOTES_v5.1.1.md).
 
+- [5.1.0 — sales festivals and safer panel errors](RELEASE_NOTES_v5.1.0.md)
 - [5.0.0 — reliability and repository maintenance](RELEASE_NOTES_v5.0.0.md)
 - [4.3.0 — card checkout, environment settings and backup/restore](RELEASE_NOTES_v4.3.0.md)
 - [4.2.0 — linked renewals and operator reliability](RELEASE_NOTES_v4.2.0.md)
